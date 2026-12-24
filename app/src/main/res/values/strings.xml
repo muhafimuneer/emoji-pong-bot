@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Pong Bot</string>
+    <string name="accessibility_description">Automatically slides the paddle during Emoji Ping Pong.</string>
+</resources>
