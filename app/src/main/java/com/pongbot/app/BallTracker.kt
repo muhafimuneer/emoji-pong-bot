@@ -9,13 +9,16 @@ class BallTracker(
     private val height: Int
 ) {
     companion object {
-        const val PLAY_TOP = 0.088f
+        // Real top wall bounce is at ~0.026 (just below status bar); UI corners are masked individually
+        const val PLAY_TOP = 0.028f
         const val PLAY_BOTTOM = 0.895f
-        const val TOP_BOUNCE_Y = 0.098f
-        const val LEFT_WALL_X = 0.038f
-        const val RIGHT_WALL_X = 0.962f
+        const val TOP_BOUNCE_Y = 0.026f
+        const val LEFT_WALL_X = 0.036f
+        const val RIGHT_WALL_X = 0.964f
         const val PADDLE_Y_DEFAULT = 0.922f
         const val DIFF_THRESH = 45
+        const val MIN_BALL_AREA = 10
+        const val MAX_BALL_AREA = 150
     }
 
     data class Point(val x: Float, val y: Float)
@@ -26,6 +29,17 @@ class BallTracker(
     private val bottomRow = (height * PLAY_BOTTOM).toInt().coerceIn(topRow + 1, height)
     private val gw = max(1, width / step)
     private val gh = max(1, (bottomRow - topRow) / step)
+
+    // Static top UI exclusion zones (X button top-left, HI badge top-right)
+    private val uiBandMaxY = (height * 0.088f).toInt()
+    private val leftUiMaxX = (width * 0.14f).toInt()
+    private val rightUiMinX = (width * 0.72f).toInt()
+
+    // Dynamic exclusion rectangle for our own floating overlay pill (in capture coordinates)
+    @Volatile private var ovX0 = -1
+    @Volatile private var ovY0 = -1
+    @Volatile private var ovX1 = -1
+    @Volatile private var ovY1 = -1
 
     private val mask = ByteArray(gw * gh)
     private val visited = ByteArray(gw * gh)
@@ -55,14 +69,28 @@ class BallTracker(
     var lastBgB: Int = 0
         private set
 
+    fun setOverlayExclusion(x0: Int, y0: Int, x1: Int, y1: Int) {
+        ovX0 = x0
+        ovY0 = y0
+        ovX1 = x1
+        ovY1 = y1
+    }
+
     fun reset() {
         history.clear()
         lastVx = 0f
         lastVy = 0f
     }
 
-    private fun median11(arr: IntArray): Int {
-        for (i in 1 until sampleCount) {
+    private fun isExcluded(x: Int, y: Int): Boolean {
+        if (y < uiBandMaxY && (x < leftUiMaxX || x > rightUiMinX)) return true
+        val ox0 = ovX0
+        if (ox0 >= 0 && x in ox0..ovX1 && y in ovY0..ovY1) return true
+        return false
+    }
+
+    private fun medianN(arr: IntArray, n: Int): Int {
+        for (i in 1 until n) {
             val v = arr[i]
             var j = i - 1
             while (j >= 0 && arr[j] > v) {
@@ -71,7 +99,7 @@ class BallTracker(
             }
             arr[j + 1] = v
         }
-        return arr[sampleCount / 2]
+        return arr[n / 2]
     }
 
     private fun isForeground(r: Int, g: Int, b: Int, bgR: Int, bgG: Int, bgB: Int): Boolean {
@@ -106,15 +134,30 @@ class BallTracker(
             val y = topRow + gy * step
             val rowOff = y * rowStride
 
+            // Sample background only from non-excluded pixels in this row
+            var sc = 0
             for (i in 0 until sampleCount) {
-                val pOff = rowOff + sampleXs[i] * pixelStride
-                medR[i] = pixels[pOff].toInt() and 0xFF
-                medG[i] = pixels[pOff + 1].toInt() and 0xFF
-                medB[i] = pixels[pOff + 2].toInt() and 0xFF
+                val sx = sampleXs[i]
+                if (!isExcluded(sx, y)) {
+                    val pOff = rowOff + sx * pixelStride
+                    medR[sc] = pixels[pOff].toInt() and 0xFF
+                    medG[sc] = pixels[pOff + 1].toInt() and 0xFF
+                    medB[sc] = pixels[pOff + 2].toInt() and 0xFF
+                    sc++
+                }
             }
-            val bgR = median11(medR)
-            val bgG = median11(medG)
-            val bgB = median11(medB)
+            if (sc == 0) {
+                for (i in 0 until sampleCount) {
+                    val pOff = rowOff + sampleXs[i] * pixelStride
+                    medR[i] = pixels[pOff].toInt() and 0xFF
+                    medG[i] = pixels[pOff + 1].toInt() and 0xFF
+                    medB[i] = pixels[pOff + 2].toInt() and 0xFF
+                }
+                sc = sampleCount
+            }
+            val bgR = medianN(medR, sc)
+            val bgG = medianN(medG, sc)
+            val bgB = medianN(medB, sc)
 
             if (gy == midGy) {
                 lastBgR = bgR
@@ -124,7 +167,9 @@ class BallTracker(
 
             val mRow = gy * gw
             for (gx in 0 until gw) {
-                val pOff = rowOff + (gx * step) * pixelStride
+                val x = gx * step
+                if (isExcluded(x, y)) continue
+                val pOff = rowOff + x * pixelStride
                 val r = pixels[pOff].toInt() and 0xFF
                 val g = pixels[pOff + 1].toInt() and 0xFF
                 val b = pixels[pOff + 2].toInt() and 0xFF
@@ -134,8 +179,9 @@ class BallTracker(
             }
         }
 
-        var bestArea = max(4, (gw * gw * 0.0005f).toInt())
-        val maxDim = (gw * 0.18f).toInt()
+        // Real ball is ~80-87 grid px (40-87 when partially near an edge); Game Over popups are >200
+        var bestArea = MIN_BALL_AREA - 1
+        val maxDim = (gw * 0.17f).toInt()
         var bestX = -1f
         var bestY = -1f
         var foundArea = 0
@@ -194,7 +240,10 @@ class BallTracker(
                     val bw = maxX - minX + 1
                     val bh = maxY - minY + 1
                     val aspect = bw.toFloat() / max(bh, 1).toFloat()
-                    if (area > bestArea && bw >= 3 && bh >= 3 && bw < maxDim && bh < maxDim && aspect in 0.45f..2.2f) {
+                    if (area in (bestArea + 1)..MAX_BALL_AREA &&
+                        bw >= 3 && bh >= 3 && bw < maxDim && bh < maxDim &&
+                        aspect in 0.45f..2.2f
+                    ) {
                         bestArea = area
                         foundArea = area
                         bestX = (sumX.toFloat() / area) * step
@@ -217,9 +266,9 @@ class BallTracker(
             medG[i] = pixels[pOff + 1].toInt() and 0xFF
             medB[i] = pixels[pOff + 2].toInt() and 0xFF
         }
-        val bgR = median11(medR)
-        val bgG = median11(medG)
-        val bgB = median11(medB)
+        val bgR = medianN(medR, sampleCount)
+        val bgG = medianN(medG, sampleCount)
+        val bgB = medianN(medB, sampleCount)
 
         var count = 0
         var sumX = 0L
@@ -263,9 +312,9 @@ class BallTracker(
                 medG[i] = pixels[pOff + 1].toInt() and 0xFF
                 medB[i] = pixels[pOff + 2].toInt() and 0xFF
             }
-            val bgR = median11(medR)
-            val bgG = median11(medG)
-            val bgB = median11(medB)
+            val bgR = medianN(medR, sampleCount)
+            val bgG = medianN(medG, sampleCount)
+            val bgB = medianN(medB, sampleCount)
 
             var count = 0
             var sumX = 0L

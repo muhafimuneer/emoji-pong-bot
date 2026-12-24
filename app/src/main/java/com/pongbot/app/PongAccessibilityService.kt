@@ -17,6 +17,8 @@ class PongAccessibilityService : AccessibilityService() {
             private set
 
         private const val STROKE_DURATION_MS = 20L
+        private const val MIN_MOVE_PX = 2.0f
+        private const val DITHER_PX = 3.0f
     }
 
     private enum class TouchState { IDLE, HOLDING, REFRESHING }
@@ -44,6 +46,7 @@ class PongAccessibilityService : AccessibilityService() {
     private var state = TouchState.IDLE
     private var currentX = 500f
     private var currentY = 2000f
+    private var ditherDir = 1f
     private var lastStroke: GestureDescription.StrokeDescription? = null
 
     override fun onServiceConnected() {
@@ -82,26 +85,29 @@ class PongAccessibilityService : AccessibilityService() {
 
     fun isHolding(): Boolean = !isIdle
 
-    fun movePaddleTo(targetX: Float, paddleY: Float, startXIfIdle: Float? = null) {
-        val clampedX = targetX.coerceIn(2f, screenW - 2f)
-        val clampedY = paddleY.coerceIn(2f, screenH - 2f)
+    /**
+     * Always starts new holds directly at [targetX] (game uses absolute touch X),
+     * preventing backwards teleports to stale 50ms-old paddle positions.
+     */
+    fun movePaddleTo(targetX: Float, paddleY: Float) {
+        val clampedX = targetX.coerceIn(6f, screenW - 6f)
+        val clampedY = paddleY.coerceIn(6f, screenH - 6f)
         desiredX = clampedX
         desiredY = clampedY
         wantHold = true
 
         if (isIdle) {
-            val initX = (startXIfIdle ?: clampedX).coerceIn(2f, screenW - 2f)
             mainHandler.post {
                 if (wantHold && state == TouchState.IDLE) {
-                    startNewHold(initX, clampedY)
+                    startNewHold(clampedX, clampedY)
                 }
             }
         }
     }
 
     fun requestSafeRefresh(regrabX: Float, paddleY: Float) {
-        refreshX = regrabX.coerceIn(2f, screenW - 2f)
-        refreshY = paddleY.coerceIn(2f, screenH - 2f)
+        refreshX = regrabX.coerceIn(6f, screenW - 6f)
+        refreshY = paddleY.coerceIn(6f, screenH - 6f)
         refreshRequested = true
     }
 
@@ -134,6 +140,21 @@ class PongAccessibilityService : AccessibilityService() {
         isIdle = true
     }
 
+    /**
+     * Guarantees every continuation Path has strictly non-zero length (>= 2px).
+     * Android/Samsung cancels continueStroke() whenever Path length is 0.
+     */
+    private fun ensureNonZeroX(fromX: Float, targetX: Float): Float {
+        if (abs(targetX - fromX) >= MIN_MOVE_PX) return targetX
+        var candidate = fromX + ditherDir * DITHER_PX
+        if (candidate < 6f || candidate > screenW - 6f) {
+            ditherDir = -ditherDir
+            candidate = (fromX + ditherDir * DITHER_PX).coerceIn(6f, screenW - 6f)
+        }
+        ditherDir = -ditherDir
+        return candidate
+    }
+
     private fun finishStroke(restartAfter: Boolean) {
         val stroke = lastStroke
         lastStroke = null
@@ -148,7 +169,11 @@ class PongAccessibilityService : AccessibilityService() {
             return
         }
 
-        val path = Path().apply { moveTo(currentX, currentY) }
+        val endX = ensureNonZeroX(currentX, currentX)
+        val path = Path().apply {
+            moveTo(currentX, currentY)
+            lineTo(endX, currentY)
+        }
         val endStroke = try {
             stroke.continueStroke(path, 0L, 6L, false)
         } catch (_: Exception) {
@@ -176,7 +201,7 @@ class PongAccessibilityService : AccessibilityService() {
         if (restartAfter && wantHold) {
             mainHandler.postDelayed({
                 if (wantHold && state == TouchState.REFRESHING) {
-                    startNewHold(refreshX, refreshY)
+                    startNewHold(desiredX.coerceIn(6f, screenW - 6f), desiredY.coerceIn(6f, screenH - 6f))
                 } else {
                     goIdle()
                 }
@@ -200,14 +225,13 @@ class PongAccessibilityService : AccessibilityService() {
             return
         }
 
-        val nextX = desiredX.coerceIn(2f, screenW - 2f)
-        val nextY = desiredY.coerceIn(2f, screenH - 2f)
+        val targetX = desiredX.coerceIn(6f, screenW - 6f)
+        val nextY = desiredY.coerceIn(6f, screenH - 6f)
+        val actualNextX = ensureNonZeroX(currentX, targetX)
 
         val path = Path().apply {
             moveTo(currentX, currentY)
-            if (abs(nextX - currentX) > 0.5f || abs(nextY - currentY) > 0.5f) {
-                lineTo(nextX, nextY)
-            }
+            lineTo(actualNextX, nextY)
         }
 
         val stroke = try {
@@ -227,9 +251,9 @@ class PongAccessibilityService : AccessibilityService() {
         val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription?) {
                 lastStrokeActualMs = SystemClock.uptimeMillis() - dispatchT0
-                currentX = nextX
+                currentX = actualNextX
                 currentY = nextY
-                lastFingerX = nextX
+                lastFingerX = actualNextX
                 lastStroke = stroke
                 dispatchNextStroke()
             }

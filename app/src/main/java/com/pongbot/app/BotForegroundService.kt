@@ -84,13 +84,9 @@ class BotForegroundService : Service() {
     private var lastBallX = 0f
     private var lastBallY = 0f
     private var detectedPaddleYNorm = BallTracker.PADDLE_Y_DEFAULT
-    private var lastPaddleXCap: Float? = null
     private var lastRefreshTimeSec = 0.0
-    private var paddleStuckSinceSec = 0.0
-    private var lastObservedPaddleX = -1f
     private var frameCounter = 0
 
-    // In-memory ring buffer so logging adds ~0 ms latency during play
     private val logLock = Any()
     private val logLines = ArrayDeque<String>(4096)
     private var sessionStartNano = 0L
@@ -133,8 +129,8 @@ class BotForegroundService : Service() {
         nm.createNotificationChannel(channel)
 
         val notification = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Pong Bot v4 Active")
-            .setContentText("Tap START to play, PAUSE to save CSV log to Downloads.")
+            .setContentTitle("Pong Bot v5 Active")
+            .setContentText("Tap START to play, PAUSE to save log.")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setOngoing(true)
             .build()
@@ -165,71 +161,87 @@ class BotForegroundService : Service() {
         PongAccessibilityService.instance?.setScreenSize(screenW, screenH)
     }
 
+    private fun syncOverlayMask() {
+        val view = overlayView ?: return
+        val tr = tracker ?: return
+        if (view.width <= 0 || view.height <= 0) return
+        val loc = IntArray(2)
+        view.getLocationOnScreen(loc)
+        val sx = capW.toFloat() / screenW.toFloat()
+        val sy = capH.toFloat() / screenH.toFloat()
+        val pad = 4
+        val x0 = (loc[0] * sx).toInt() - pad
+        val y0 = (loc[1] * sy).toInt() - pad
+        val x1 = ((loc[0] + view.width) * sx).toInt() + pad
+        val y1 = ((loc[1] + view.height) * sy).toInt() + pad
+        tr.setOverlayExclusion(x0, y0, x1, y1)
+    }
+
     private fun showFloatingOverlay() {
         if (overlayView != null) return
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(16, 10, 16, 10)
+            setPadding(12, 6, 12, 6)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#DD1E1E24"))
-                cornerRadius = 48f
+                cornerRadius = 40f
             }
         }
 
         val btnToggle = Button(this).apply {
             text = "START"
-            textSize = 12f
+            textSize = 11f
             setTextColor(Color.WHITE)
-            setPadding(24, 6, 24, 6)
+            setPadding(20, 4, 20, 4)
             minHeight = 0
             minimumHeight = 0
             minWidth = 0
             minimumWidth = 0
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#2E7D32"))
-                cornerRadius = 32f
+                cornerRadius = 28f
             }
             setOnClickListener {
                 botRunning = !botRunning
                 tracker?.reset()
-                paddleStuckSinceSec = 0.0
                 if (botRunning) {
+                    syncOverlayMask()
                     PongAccessibilityService.instance?.resetDiagnostics()
                     synchronized(logLock) {
                         logLines.clear()
                     }
                     sessionStartNano = System.nanoTime()
                     idleLoggedCount = 0
-                    updateOverlayUI("REC WAIT")
+                    updateOverlayUI("v5 WAIT")
                 } else {
                     PongAccessibilityService.instance?.releaseFinger()
                     saveLogToDownloadsAsync(clearAfter = true)
-                    updateOverlayUI("v4 PAUSED")
+                    updateOverlayUI("v5 PAUSED")
                 }
             }
         }
 
         val tvStatus = TextView(this).apply {
-            text = "v4 READY"
+            text = "v5 READY"
             textSize = 11f
             setTextColor(Color.parseColor("#E0E0E0"))
-            setPadding(18, 0, 18, 0)
+            setPadding(14, 0, 14, 0)
         }
 
         val btnClose = Button(this).apply {
             text = "✕"
-            textSize = 12f
+            textSize = 11f
             setTextColor(Color.WHITE)
-            setPadding(18, 6, 18, 6)
+            setPadding(16, 4, 16, 4)
             minHeight = 0
             minimumHeight = 0
             minWidth = 0
             minimumWidth = 0
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#C62828"))
-                cornerRadius = 32f
+                cornerRadius = 28f
             }
             setOnClickListener {
                 saveLogToDownloadsSync(clearAfter = true)
@@ -250,7 +262,7 @@ class BotForegroundService : Service() {
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             x = 0
-            y = 18
+            y = 6
         }
 
         var initX = 0
@@ -270,16 +282,22 @@ class BotForegroundService : Service() {
                     params.x = initX + (event.rawX - touchX).toInt()
                     params.y = initY + (event.rawY - touchY).toInt()
                     windowManager.updateViewLayout(container, params)
+                    container.post { syncOverlayMask() }
                     true
                 }
                 else -> false
             }
         }
 
+        container.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            syncOverlayMask()
+        }
+
         toggleBtn = btnToggle
         statusText = tvStatus
         overlayView = container
         windowManager.addView(container, params)
+        container.post { syncOverlayMask() }
     }
 
     private fun updateOverlayUI(status: String) {
@@ -288,7 +306,7 @@ class BotForegroundService : Service() {
                 text = if (botRunning) "PAUSE" else "START"
                 background = GradientDrawable().apply {
                     setColor(Color.parseColor(if (botRunning) "#EF6C00" else "#2E7D32"))
-                    cornerRadius = 32f
+                    cornerRadius = 28f
                 }
             }
             statusText?.text = status
@@ -362,7 +380,7 @@ class BotForegroundService : Service() {
         }
 
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val filename = "pong_bot_log_$stamp.csv"
+        val filename = "pong_bot_v5_$stamp.csv"
         val sb = StringBuilder(snapshot.size * 85 + CSV_HEADER.length + 2)
         sb.append(CSV_HEADER).append('\n')
         for (row in snapshot) {
@@ -483,19 +501,14 @@ class BotForegroundService : Service() {
 
             frameCounter++
             var currentPaddleX: Float? = null
-            if (frameCounter % 30 == 1 || lastPaddleXCap == null) {
+            if (frameCounter % 30 == 1) {
                 val pad = tr.findPaddle(bytes, rowStride, pixelStride)
                 if (pad != null) {
                     currentPaddleX = pad.x
-                    lastPaddleXCap = pad.x
                     detectedPaddleYNorm = (pad.y / capH.toFloat()).coerceIn(0.89f, 0.96f)
                 }
             } else {
-                val px = tr.findPaddleFast(bytes, rowStride, pixelStride, detectedPaddleYNorm)
-                if (px != null) {
-                    currentPaddleX = px
-                    lastPaddleXCap = px
-                }
+                currentPaddleX = tr.findPaddleFast(bytes, rowStride, pixelStride, detectedPaddleYNorm)
             }
 
             val scaleX = screenW.toFloat() / capW.toFloat()
@@ -507,12 +520,11 @@ class BotForegroundService : Service() {
                 if (nowSec - lastSeenTime > 0.65) {
                     service.releaseFinger()
                     tr.reset()
-                    paddleStuckSinceSec = 0.0
                     if (idleLoggedCount < 45) {
                         idleLoggedCount++
                         appendLogRow(t0, null, tr, -1f, currentPaddleX, fingerCapX, scanMs, service, "WAIT")
                     }
-                    if (frameCounter % 15 == 0) updateOverlayUI("REC WAIT")
+                    if (frameCounter % 15 == 0) updateOverlayUI("v5 WAIT")
                 } else {
                     appendLogRow(t0, null, tr, -1f, currentPaddleX, fingerCapX, scanMs, service, "LOST")
                 }
@@ -529,12 +541,11 @@ class BotForegroundService : Service() {
             if (nowSec - lastMovedTime > 0.55) {
                 service.releaseFinger()
                 tr.reset()
-                paddleStuckSinceSec = 0.0
                 if (idleLoggedCount < 45) {
                     idleLoggedCount++
                     appendLogRow(t0, ball, tr, -1f, currentPaddleX, fingerCapX, scanMs, service, "IDLE")
                 }
-                if (frameCounter % 15 == 0) updateOverlayUI("REC IDLE")
+                if (frameCounter % 15 == 0) updateOverlayUI("v5 IDLE")
                 return
             }
 
@@ -544,11 +555,10 @@ class BotForegroundService : Service() {
 
             val targetScreenX = targetCapX * scaleX
             val paddleScreenY = screenH * detectedPaddleYNorm
-            val actualPaddleCapX = currentPaddleX ?: lastPaddleXCap
-            val startScreenX = actualPaddleCapX?.let { it * scaleX }
 
             var eventTag = "RUN"
 
+            // Reset Android's 60-second continuous-gesture timer cleanly while ball heads UP
             val holdAgeMs = service.currentHoldAgeMs()
             val ballSafelyGoingUp = tr.lastVy < -20f && ball.y < capH * 0.65f
             val canRefreshNow = (nowSec - lastRefreshTimeSec) > 5.0
@@ -558,37 +568,18 @@ class BotForegroundService : Service() {
                 )
             ) {
                 lastRefreshTimeSec = nowSec
-                paddleStuckSinceSec = 0.0
-                service.requestSafeRefresh(startScreenX ?: targetScreenX, paddleScreenY)
+                service.requestSafeRefresh(targetScreenX, paddleScreenY)
                 eventTag = "SYNC"
                 updateOverlayUI("SYNC")
             }
 
-            if (actualPaddleCapX != null && service.isHolding()) {
-                val paddleMoved = abs(actualPaddleCapX - lastObservedPaddleX)
-                val distFromTarget = abs(actualPaddleCapX - targetCapX)
-                if (paddleMoved < 2.0f && distFromTarget > capW * 0.20f) {
-                    if (paddleStuckSinceSec == 0.0) paddleStuckSinceSec = nowSec
-                    if ((nowSec - paddleStuckSinceSec) > 0.65 && canRefreshNow) {
-                        lastRefreshTimeSec = nowSec
-                        paddleStuckSinceSec = 0.0
-                        service.requestSafeRefresh(actualPaddleCapX * scaleX, paddleScreenY)
-                        eventTag = "REGRAB"
-                        updateOverlayUI("REGRAB")
-                    }
-                } else {
-                    paddleStuckSinceSec = 0.0
-                }
-                lastObservedPaddleX = actualPaddleCapX
-            }
-
-            service.movePaddleTo(targetScreenX, paddleScreenY, startScreenX)
+            service.movePaddleTo(targetScreenX, paddleScreenY)
             appendLogRow(t0, ball, tr, targetCapX, currentPaddleX, fingerCapX, scanMs, service, eventTag)
 
             if (frameCounter % 12 == 0) {
                 val ms = scanMs.roundToInt()
                 val c = service.cancelCount
-                updateOverlayUI(if (c > 0) "REC ${ms}ms C$c" else "REC ${ms}ms")
+                updateOverlayUI(if (c > 0) "v5 ${ms}ms C$c" else "v5 ${ms}ms")
             }
         } catch (_: Exception) {
         } finally {

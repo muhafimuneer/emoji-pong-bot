@@ -36,13 +36,13 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         val title = TextView(this).apply {
-            text = "Emoji Pong Bot v4 (Flight Recorder)"
-            textSize = 22f
+            text = "Emoji Pong Bot v5"
+            textSize = 24f
             setTextColor(Color.BLACK)
             setPadding(0, 0, 0, 12)
         }
         val subtitle = TextView(this).apply {
-            text = "Same v3 engine + records every frame to Downloads/pong_bot_log_*.csv when you tap PAUSE or X."
+            text = "v5: Zero-cancel micro-dither hold, no stale-paddle teleports, top-wall tracking & auto-masked pill."
             textSize = 14f
             setTextColor(Color.DKGRAY)
             setPadding(0, 0, 0, 32)
@@ -75,7 +75,7 @@ class MainActivity : Activity() {
         }
 
         val hint = TextView(this).apply {
-            text = "How to record: Tap START, play 1-3 runs until it dies around 45-58, then tap PAUSE. Your CSV saves automatically to My Files > Downloads."
+            text = "Log recorder stays on: tap PAUSE anytime to save Downloads/pong_bot_v5_*.csv."
             textSize = 13f
             setTextColor(Color.DKGRAY)
             setPadding(0, 24, 0, 20)
