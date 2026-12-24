@@ -123,8 +123,7 @@ class MainActivity : Activity() {
 
         val lastLog = getSharedPreferences(BotForegroundService.PREFS_NAME, Context.MODE_PRIVATE)
             .getString(BotForegroundService.KEY_LAST_LOG, null)
-        tvLastLog.text = if (lastLog != null) "Last saved log:
-$lastLog" else "No log saved yet."
+        tvLastLog.text = if (lastLog != null) "Last saved log:\n$lastLog" else "No log saved yet."
     }
 
     private fun launchBot() {

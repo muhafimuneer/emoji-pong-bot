@@ -364,11 +364,9 @@ class BotForegroundService : Service() {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val filename = "pong_bot_log_$stamp.csv"
         val sb = StringBuilder(snapshot.size * 85 + CSV_HEADER.length + 2)
-        sb.append(CSV_HEADER).append('
-')
+        sb.append(CSV_HEADER).append('\n')
         for (row in snapshot) {
-            sb.append(row).append('
-')
+            sb.append(row).append('\n')
         }
         val payload = sb.toString().toByteArray(Charsets.UTF_8)
 
