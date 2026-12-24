@@ -8,7 +8,6 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
-import android.view.Gravity
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -36,13 +35,13 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         val title = TextView(this).apply {
-            text = "Emoji Pong Bot"
+            text = "Emoji Pong Bot v2"
             textSize = 24f
             setTextColor(Color.BLACK)
             setPadding(0, 0, 0, 12)
         }
         val subtitle = TextView(this).apply {
-            text = "Complete Steps 1 & 2 once, then tap Step 3 to open the floating START button."
+            text = "v2: 60s touch-limit fix, 2x faster drag, ROI tracking & OLS bounce math."
             textSize = 14f
             setTextColor(Color.DKGRAY)
             setPadding(0, 0, 0, 36)
@@ -138,7 +137,6 @@ class MainActivity : Activity() {
                 putExtra(BotForegroundService.EXTRA_RESULT_DATA, data)
             }
             startForegroundService(svc)
-            // Minimize so you can jump straight into the game
             moveTaskToBack(true)
         }
     }

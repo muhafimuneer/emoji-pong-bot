@@ -38,6 +38,10 @@ class BotForegroundService : Service() {
         const val EXTRA_RESULT_DATA = "result_data"
         private const val CHANNEL_ID = "pong_bot_channel"
         private const val NOTIF_ID = 101
+
+        // Proactively refresh continuous touch well before Android's 60s hard limit
+        private const val SAFE_REFRESH_AGE_MS = 25_000L
+        private const val FORCE_REFRESH_AGE_MS = 48_000L
     }
 
     private lateinit var windowManager: WindowManager
@@ -67,6 +71,9 @@ class BotForegroundService : Service() {
     private var lastBallY = 0f
     private var detectedPaddleYNorm = BallTracker.PADDLE_Y_DEFAULT
     private var lastPaddleXCap: Float? = null
+    private var lastRefreshTimeSec = 0.0
+    private var paddleStuckSinceSec = 0.0
+    private var lastObservedPaddleX = -1f
     private var frameCounter = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -106,7 +113,7 @@ class BotForegroundService : Service() {
         nm.createNotificationChannel(channel)
 
         val notification = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Pong Bot Active")
+            .setContentTitle("Pong Bot v2 Active")
             .setContentText("Use the floating START button on screen.")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setOngoing(true)
@@ -132,7 +139,6 @@ class BotForegroundService : Service() {
             screenH = dm.heightPixels
         }
 
-        // Quarter resolution: ultra-fast GPU downscale + < 3ms CPU scan
         capW = (screenW / 4).coerceAtLeast(180)
         capH = (screenH / 4).coerceAtLeast(320)
         tracker = BallTracker(capW, capH)
@@ -168,6 +174,7 @@ class BotForegroundService : Service() {
             setOnClickListener {
                 botRunning = !botRunning
                 tracker?.reset()
+                paddleStuckSinceSec = 0.0
                 if (!botRunning) {
                     PongAccessibilityService.instance?.releaseFinger()
                 }
@@ -176,7 +183,7 @@ class BotForegroundService : Service() {
         }
 
         val tvStatus = TextView(this).apply {
-            text = "PAUSED"
+            text = "v2 PAUSED"
             textSize = 11f
             setTextColor(Color.parseColor("#E0E0E0"))
             setPadding(18, 0, 18, 0)
@@ -213,10 +220,9 @@ class BotForegroundService : Service() {
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             x = 0
-            y = 24
+            y = 18
         }
 
-        // Let the user drag the floating pill by holding the status text
         var initX = 0
         var initY = 0
         var touchX = 0f
@@ -320,15 +326,20 @@ class BotForegroundService : Service() {
 
             val tr = tracker ?: return
             val nowSec = t0 / 1_000_000_000.0
-            val ball = tr.findBall(bytes, rowStride, pixelStride)
+            val ball = tr.findBall(bytes, rowStride, pixelStride, nowSec)
 
-            // Periodically verify paddle row so it works on both games & layouts
+            // Re-scan paddle vertical row occasionally, and read paddle X every frame (<0.05ms)
             frameCounter++
-            if (frameCounter % 15 == 1 || lastPaddleXCap == null) {
+            if (frameCounter % 30 == 1 || lastPaddleXCap == null) {
                 val pad = tr.findPaddle(bytes, rowStride, pixelStride)
                 if (pad != null) {
                     lastPaddleXCap = pad.x
                     detectedPaddleYNorm = (pad.y / capH.toFloat()).coerceIn(0.89f, 0.96f)
+                }
+            } else {
+                val px = tr.findPaddleFast(bytes, rowStride, pixelStride, detectedPaddleYNorm)
+                if (px != null) {
+                    lastPaddleXCap = px
                 }
             }
 
@@ -336,22 +347,25 @@ class BotForegroundService : Service() {
                 if (nowSec - lastSeenTime > 0.65) {
                     service.releaseFinger()
                     tr.reset()
+                    paddleStuckSinceSec = 0.0
                     if (frameCounter % 15 == 0) updateOverlayUI("WAIT")
+                } else if (frameCounter % 6 == 0) {
+                    updateOverlayUI("LOST")
                 }
                 return
             }
 
             lastSeenTime = nowSec
-            if (abs(ball.x - lastBallX) + abs(ball.y - lastBallY) > 1.5f) {
+            if (abs(ball.x - lastBallX) + abs(ball.y - lastBallY) > 1.2f) {
                 lastMovedTime = nowSec
                 lastBallX = ball.x
                 lastBallY = ball.y
             }
 
             if (nowSec - lastMovedTime > 0.55) {
-                // Ball is frozen (start screen or game over)
                 service.releaseFinger()
                 tr.reset()
+                paddleStuckSinceSec = 0.0
                 if (frameCounter % 15 == 0) updateOverlayUI("IDLE")
                 return
             }
@@ -359,15 +373,54 @@ class BotForegroundService : Service() {
             tr.addSample(nowSec, ball)
             val targetCapX = tr.predictTargetX(detectedPaddleYNorm)
 
-            val targetScreenX = targetCapX * (screenW.toFloat() / capW.toFloat())
+            val scaleX = screenW.toFloat() / capW.toFloat()
+            val targetScreenX = targetCapX * scaleX
             val paddleScreenY = screenH * detectedPaddleYNorm
-            val startScreenX = lastPaddleXCap?.let { it * (screenW.toFloat() / capW.toFloat()) }
+            val actualPaddleCapX = lastPaddleXCap
+            val startScreenX = actualPaddleCapX?.let { it * scaleX }
+
+            // 1. Prevent Android's 60-second GestureDescription hard cutoff by safely refreshing
+            //    the hold while the ball is heading UP away from the paddle.
+            val holdAgeMs = service.currentHoldAgeMs()
+            val ballSafelyGoingUp = tr.lastVy < -25f && ball.y < capH * 0.70f
+            val canRefreshNow = (nowSec - lastRefreshTimeSec) > 3.0
+            if (canRefreshNow && (
+                    (holdAgeMs > SAFE_REFRESH_AGE_MS && ballSafelyGoingUp) ||
+                    holdAgeMs > FORCE_REFRESH_AGE_MS
+                )
+            ) {
+                lastRefreshTimeSec = nowSec
+                paddleStuckSinceSec = 0.0
+                service.refreshTouchAt(startScreenX ?: targetScreenX, paddleScreenY)
+                updateOverlayUI("SYNC")
+                return
+            }
+
+            // 2. Closed-loop stuck-paddle detector: if the paddle ever stops responding
+            //    far from target, immediately re-grab at its actual observed position.
+            if (actualPaddleCapX != null && service.isHolding()) {
+                val paddleMoved = abs(actualPaddleCapX - lastObservedPaddleX)
+                val distFromTarget = abs(actualPaddleCapX - targetCapX)
+                if (paddleMoved < 2.5f && distFromTarget > capW * 0.16f) {
+                    if (paddleStuckSinceSec == 0.0) paddleStuckSinceSec = nowSec
+                    if ((nowSec - paddleStuckSinceSec) > 0.22 && canRefreshNow) {
+                        lastRefreshTimeSec = nowSec
+                        paddleStuckSinceSec = 0.0
+                        service.refreshTouchAt(actualPaddleCapX * scaleX, paddleScreenY)
+                        updateOverlayUI("REGRAB")
+                        return
+                    }
+                } else {
+                    paddleStuckSinceSec = 0.0
+                }
+                lastObservedPaddleX = actualPaddleCapX
+            }
 
             service.movePaddleTo(targetScreenX, paddleScreenY, startScreenX)
 
             if (frameCounter % 12 == 0) {
                 val ms = (System.nanoTime() - t0) / 1_000_000L
-                updateOverlayUI("RUN ${ms}ms")
+                updateOverlayUI("v2 ${ms}ms")
             }
         } catch (_: Exception) {
         } finally {
