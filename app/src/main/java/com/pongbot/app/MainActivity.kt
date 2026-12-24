@@ -22,6 +22,7 @@ class MainActivity : Activity() {
 
     private lateinit var tvAccStatus: TextView
     private lateinit var tvOverlayStatus: TextView
+    private lateinit var tvLastLog: TextView
     private lateinit var btnLaunch: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -35,16 +36,16 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         val title = TextView(this).apply {
-            text = "Emoji Pong Bot v3"
-            textSize = 24f
+            text = "Emoji Pong Bot v4 (Flight Recorder)"
+            textSize = 22f
             setTextColor(Color.BLACK)
             setPadding(0, 0, 0, 12)
         }
         val subtitle = TextView(this).apply {
-            text = "v3: Fixed v2 badge-lock, gesture race condition & 20ms smooth drag."
+            text = "Same v3 engine + records every frame to Downloads/pong_bot_log_*.csv when you tap PAUSE or X."
             textSize = 14f
             setTextColor(Color.DKGRAY)
-            setPadding(0, 0, 0, 36)
+            setPadding(0, 0, 0, 32)
         }
 
         tvAccStatus = TextView(this).apply {
@@ -60,7 +61,7 @@ class MainActivity : Activity() {
 
         tvOverlayStatus = TextView(this).apply {
             textSize = 15f
-            setPadding(0, 32, 0, 8)
+            setPadding(0, 28, 0, 8)
         }
         val btnOverlay = Button(this).apply {
             text = "Step 2: Allow Floating Overlay"
@@ -74,16 +75,22 @@ class MainActivity : Activity() {
         }
 
         val hint = TextView(this).apply {
-            text = "Tip (Android 13+): If Pong Bot is grayed out in Accessibility, go to Settings > Apps > Pong Bot > 3 dots (top-right) > Allow restricted settings."
-            textSize = 12f
-            setTextColor(Color.GRAY)
-            setPadding(0, 28, 0, 28)
+            text = "How to record: Tap START, play 1-3 runs until it dies around 45-58, then tap PAUSE. Your CSV saves automatically to My Files > Downloads."
+            textSize = 13f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, 24, 0, 20)
         }
 
         btnLaunch = Button(this).apply {
             text = "Step 3: Launch Floating Bot"
             textSize = 16f
             setOnClickListener { launchBot() }
+        }
+
+        tvLastLog = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor("#1565C0"))
+            setPadding(0, 28, 0, 12)
         }
 
         root.addView(title)
@@ -94,6 +101,7 @@ class MainActivity : Activity() {
         root.addView(btnOverlay)
         root.addView(hint)
         root.addView(btnLaunch)
+        root.addView(tvLastLog)
 
         setContentView(scroll)
     }
@@ -112,6 +120,11 @@ class MainActivity : Activity() {
 
         tvOverlayStatus.text = if (ovOk) "✓ Step 2: Floating Overlay ON" else "✗ Step 2: Floating Overlay OFF"
         tvOverlayStatus.setTextColor(if (ovOk) Color.parseColor("#2E7D32") else Color.parseColor("#C62828"))
+
+        val lastLog = getSharedPreferences(BotForegroundService.PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(BotForegroundService.KEY_LAST_LOG, null)
+        tvLastLog.text = if (lastLog != null) "Last saved log:
+$lastLog" else "No log saved yet."
     }
 
     private fun launchBot() {

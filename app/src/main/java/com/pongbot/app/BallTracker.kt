@@ -9,7 +9,6 @@ class BallTracker(
     private val height: Int
 ) {
     companion object {
-        // Safely below top X button & HI badge (which end at ~0.072) and above top bounce (~0.096)
         const val PLAY_TOP = 0.088f
         const val PLAY_BOTTOM = 0.895f
         const val TOP_BOUNCE_Y = 0.098f
@@ -45,6 +44,16 @@ class BallTracker(
         private set
     var lastVy: Float = 0f
         private set
+    var lastBallArea: Int = 0
+        private set
+    var lastPaddleWidth: Int = 0
+        private set
+    var lastBgR: Int = 0
+        private set
+    var lastBgG: Int = 0
+        private set
+    var lastBgB: Int = 0
+        private set
 
     fun reset() {
         history.clear()
@@ -71,7 +80,6 @@ class BallTracker(
         val db = abs(b - bgB)
         if (max(dr, max(dg, db)) <= DIFF_THRESH) return false
 
-        // Proven v1 translucent score-digit filter
         val r1 = (r + 1f) / (bgR + 1f)
         val g1 = (g + 1f) / (bgG + 1f)
         val b1 = (b + 1f) / (bgB + 1f)
@@ -89,13 +97,10 @@ class BallTracker(
         return true
     }
 
-    /**
-     * Proven full-frame scan (<3ms at quarter-res) with ball aspect-ratio guard
-     * so thin UI slivers can never hijack tracking.
-     */
     fun findBall(pixels: ByteArray, rowStride: Int, pixelStride: Int): Point? {
         mask.fill(0)
         visited.fill(0)
+        val midGy = gh / 2
 
         for (gy in 0 until gh) {
             val y = topRow + gy * step
@@ -110,6 +115,12 @@ class BallTracker(
             val bgR = median11(medR)
             val bgG = median11(medG)
             val bgB = median11(medB)
+
+            if (gy == midGy) {
+                lastBgR = bgR
+                lastBgG = bgG
+                lastBgB = bgB
+            }
 
             val mRow = gy * gw
             for (gx in 0 until gw) {
@@ -127,6 +138,7 @@ class BallTracker(
         val maxDim = (gw * 0.18f).toInt()
         var bestX = -1f
         var bestY = -1f
+        var foundArea = 0
 
         for (gy in 0 until gh) {
             val mRow = gy * gw
@@ -184,6 +196,7 @@ class BallTracker(
                     val aspect = bw.toFloat() / max(bh, 1).toFloat()
                     if (area > bestArea && bw >= 3 && bh >= 3 && bw < maxDim && bh < maxDim && aspect in 0.45f..2.2f) {
                         bestArea = area
+                        foundArea = area
                         bestX = (sumX.toFloat() / area) * step
                         bestY = topRow + (sumY.toFloat() / area) * step
                     }
@@ -191,6 +204,7 @@ class BallTracker(
             }
         }
 
+        lastBallArea = foundArea
         return if (bestX >= 0f) Point(bestX, bestY) else null
     }
 
@@ -221,7 +235,13 @@ class BallTracker(
         }
         val minW = (width * 0.14f).toInt()
         val maxW = (width * 0.45f).toInt()
-        return if (count in minW..maxW) sumX.toFloat() / count else null
+        return if (count in minW..maxW) {
+            lastPaddleWidth = count
+            sumX.toFloat() / count
+        } else {
+            lastPaddleWidth = 0
+            null
+        }
     }
 
     fun findPaddle(pixels: ByteArray, rowStride: Int, pixelStride: Int): Point? {
@@ -267,6 +287,7 @@ class BallTracker(
             y += 2
         }
 
+        lastPaddleWidth = bestCount
         return if (bestX >= 0f) Point(bestX, bestY) else null
     }
 

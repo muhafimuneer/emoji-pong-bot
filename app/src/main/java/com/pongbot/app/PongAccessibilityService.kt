@@ -16,7 +16,6 @@ class PongAccessibilityService : AccessibilityService() {
         var instance: PongAccessibilityService? = null
             private set
 
-        // Proven reliable duration (~1.2 frames on 60Hz) — prevents Samsung gesture cancellations
         private const val STROKE_DURATION_MS = 20L
     }
 
@@ -35,6 +34,10 @@ class PongAccessibilityService : AccessibilityService() {
     @Volatile private var refreshX = 500f
     @Volatile private var refreshY = 2000f
     @Volatile var cancelCount = 0
+        private set
+    @Volatile var lastFingerX = -1f
+        private set
+    @Volatile var lastStrokeActualMs = 0L
         private set
 
     // Accessed ONLY on mainHandler
@@ -68,6 +71,7 @@ class PongAccessibilityService : AccessibilityService() {
 
     fun resetDiagnostics() {
         cancelCount = 0
+        lastStrokeActualMs = 0L
     }
 
     fun currentHoldAgeMs(): Long {
@@ -85,7 +89,6 @@ class PongAccessibilityService : AccessibilityService() {
         desiredY = clampedY
         wantHold = true
 
-        // Only post a start request when truly IDLE; never collide with HOLDING or REFRESHING
         if (isIdle) {
             val initX = (startXIfIdle ?: clampedX).coerceIn(2f, screenW - 2f)
             mainHandler.post {
@@ -96,11 +99,6 @@ class PongAccessibilityService : AccessibilityService() {
         }
     }
 
-    /**
-     * Race-free touch refresh: flags the currently running stroke to lift cleanly
-     * inside its own onCompleted callback, then immediately re-touch at [regrabX].
-     * Guarantees zero overlapping dispatchGesture() calls.
-     */
     fun requestSafeRefresh(regrabX: Float, paddleY: Float) {
         refreshX = regrabX.coerceIn(2f, screenW - 2f)
         refreshY = paddleY.coerceIn(2f, screenH - 2f)
@@ -122,6 +120,7 @@ class PongAccessibilityService : AccessibilityService() {
         isIdle = false
         currentX = initX
         currentY = initY
+        lastFingerX = initX
         lastStroke = null
         gestureStartMs = SystemClock.uptimeMillis()
         dispatchNextStroke()
@@ -130,6 +129,7 @@ class PongAccessibilityService : AccessibilityService() {
     private fun goIdle() {
         lastStroke = null
         gestureStartMs = 0L
+        lastFingerX = -1f
         state = TouchState.IDLE
         isIdle = true
     }
@@ -222,11 +222,14 @@ class PongAccessibilityService : AccessibilityService() {
             return
         }
 
+        val dispatchT0 = SystemClock.uptimeMillis()
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription?) {
+                lastStrokeActualMs = SystemClock.uptimeMillis() - dispatchT0
                 currentX = nextX
                 currentY = nextY
+                lastFingerX = nextX
                 lastStroke = stroke
                 dispatchNextStroke()
             }
