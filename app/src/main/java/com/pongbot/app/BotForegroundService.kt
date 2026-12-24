@@ -39,9 +39,9 @@ class BotForegroundService : Service() {
         private const val CHANNEL_ID = "pong_bot_channel"
         private const val NOTIF_ID = 101
 
-        // Proactively refresh continuous touch well before Android's 60s hard limit
-        private const val SAFE_REFRESH_AGE_MS = 25_000L
-        private const val FORCE_REFRESH_AGE_MS = 48_000L
+        // Reset Android's 60s continuous-gesture timer safely while ball heads UP
+        private const val SAFE_REFRESH_AGE_MS = 38_000L
+        private const val FORCE_REFRESH_AGE_MS = 52_000L
     }
 
     private lateinit var windowManager: WindowManager
@@ -113,7 +113,7 @@ class BotForegroundService : Service() {
         nm.createNotificationChannel(channel)
 
         val notification = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Pong Bot v2 Active")
+            .setContentTitle("Pong Bot v3 Active")
             .setContentText("Use the floating START button on screen.")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setOngoing(true)
@@ -175,15 +175,16 @@ class BotForegroundService : Service() {
                 botRunning = !botRunning
                 tracker?.reset()
                 paddleStuckSinceSec = 0.0
+                PongAccessibilityService.instance?.resetDiagnostics()
                 if (!botRunning) {
                     PongAccessibilityService.instance?.releaseFinger()
                 }
-                updateOverlayUI(if (botRunning) "WAIT" else "PAUSED")
+                updateOverlayUI(if (botRunning) "WAIT" else "v3 PAUSED")
             }
         }
 
         val tvStatus = TextView(this).apply {
-            text = "v2 PAUSED"
+            text = "v3 PAUSED"
             textSize = 11f
             setTextColor(Color.parseColor("#E0E0E0"))
             setPadding(18, 0, 18, 0)
@@ -326,9 +327,8 @@ class BotForegroundService : Service() {
 
             val tr = tracker ?: return
             val nowSec = t0 / 1_000_000_000.0
-            val ball = tr.findBall(bytes, rowStride, pixelStride, nowSec)
+            val ball = tr.findBall(bytes, rowStride, pixelStride)
 
-            // Re-scan paddle vertical row occasionally, and read paddle X every frame (<0.05ms)
             frameCounter++
             if (frameCounter % 30 == 1 || lastPaddleXCap == null) {
                 val pad = tr.findPaddle(bytes, rowStride, pixelStride)
@@ -349,14 +349,12 @@ class BotForegroundService : Service() {
                     tr.reset()
                     paddleStuckSinceSec = 0.0
                     if (frameCounter % 15 == 0) updateOverlayUI("WAIT")
-                } else if (frameCounter % 6 == 0) {
-                    updateOverlayUI("LOST")
                 }
                 return
             }
 
             lastSeenTime = nowSec
-            if (abs(ball.x - lastBallX) + abs(ball.y - lastBallY) > 1.2f) {
+            if (abs(ball.x - lastBallX) + abs(ball.y - lastBallY) > 1.5f) {
                 lastMovedTime = nowSec
                 lastBallX = ball.x
                 lastBallY = ball.y
@@ -379,11 +377,10 @@ class BotForegroundService : Service() {
             val actualPaddleCapX = lastPaddleXCap
             val startScreenX = actualPaddleCapX?.let { it * scaleX }
 
-            // 1. Prevent Android's 60-second GestureDescription hard cutoff by safely refreshing
-            //    the hold while the ball is heading UP away from the paddle.
+            // 1. Race-free reset of Android's 60-second touch limit while ball heads UP
             val holdAgeMs = service.currentHoldAgeMs()
-            val ballSafelyGoingUp = tr.lastVy < -25f && ball.y < capH * 0.70f
-            val canRefreshNow = (nowSec - lastRefreshTimeSec) > 3.0
+            val ballSafelyGoingUp = tr.lastVy < -20f && ball.y < capH * 0.65f
+            val canRefreshNow = (nowSec - lastRefreshTimeSec) > 5.0
             if (canRefreshNow && (
                     (holdAgeMs > SAFE_REFRESH_AGE_MS && ballSafelyGoingUp) ||
                     holdAgeMs > FORCE_REFRESH_AGE_MS
@@ -391,24 +388,21 @@ class BotForegroundService : Service() {
             ) {
                 lastRefreshTimeSec = nowSec
                 paddleStuckSinceSec = 0.0
-                service.refreshTouchAt(startScreenX ?: targetScreenX, paddleScreenY)
+                service.requestSafeRefresh(startScreenX ?: targetScreenX, paddleScreenY)
                 updateOverlayUI("SYNC")
-                return
             }
 
-            // 2. Closed-loop stuck-paddle detector: if the paddle ever stops responding
-            //    far from target, immediately re-grab at its actual observed position.
+            // 2. Conservative stuck-paddle recovery (only if truly frozen for >0.65s)
             if (actualPaddleCapX != null && service.isHolding()) {
                 val paddleMoved = abs(actualPaddleCapX - lastObservedPaddleX)
                 val distFromTarget = abs(actualPaddleCapX - targetCapX)
-                if (paddleMoved < 2.5f && distFromTarget > capW * 0.16f) {
+                if (paddleMoved < 2.0f && distFromTarget > capW * 0.20f) {
                     if (paddleStuckSinceSec == 0.0) paddleStuckSinceSec = nowSec
-                    if ((nowSec - paddleStuckSinceSec) > 0.22 && canRefreshNow) {
+                    if ((nowSec - paddleStuckSinceSec) > 0.65 && canRefreshNow) {
                         lastRefreshTimeSec = nowSec
                         paddleStuckSinceSec = 0.0
-                        service.refreshTouchAt(actualPaddleCapX * scaleX, paddleScreenY)
+                        service.requestSafeRefresh(actualPaddleCapX * scaleX, paddleScreenY)
                         updateOverlayUI("REGRAB")
-                        return
                     }
                 } else {
                     paddleStuckSinceSec = 0.0
@@ -420,7 +414,8 @@ class BotForegroundService : Service() {
 
             if (frameCounter % 12 == 0) {
                 val ms = (System.nanoTime() - t0) / 1_000_000L
-                updateOverlayUI("v2 ${ms}ms")
+                val c = service.cancelCount
+                updateOverlayUI(if (c > 0) "v3 ${ms}ms C$c" else "v3 ${ms}ms")
             }
         } catch (_: Exception) {
         } finally {

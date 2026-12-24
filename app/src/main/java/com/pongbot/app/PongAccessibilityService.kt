@@ -16,9 +16,11 @@ class PongAccessibilityService : AccessibilityService() {
         var instance: PongAccessibilityService? = null
             private set
 
-        // Fast 10ms segments keep drag ultra-responsive at high ball speeds
-        private const val STROKE_DURATION_MS = 10L
+        // Proven reliable duration (~1.2 frames on 60Hz) — prevents Samsung gesture cancellations
+        private const val STROKE_DURATION_MS = 20L
     }
+
+    private enum class TouchState { IDLE, HOLDING, REFRESHING }
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -28,8 +30,15 @@ class PongAccessibilityService : AccessibilityService() {
     @Volatile private var screenW = 1080f
     @Volatile private var screenH = 2400f
     @Volatile private var gestureStartMs = 0L
+    @Volatile private var isIdle = true
+    @Volatile private var refreshRequested = false
+    @Volatile private var refreshX = 500f
+    @Volatile private var refreshY = 2000f
+    @Volatile var cancelCount = 0
+        private set
 
-    private var holding = false
+    // Accessed ONLY on mainHandler
+    private var state = TouchState.IDLE
     private var currentX = 500f
     private var currentY = 2000f
     private var lastStroke: GestureDescription.StrokeDescription? = null
@@ -57,13 +66,17 @@ class PongAccessibilityService : AccessibilityService() {
         screenH = h.toFloat().coerceAtLeast(100f)
     }
 
-    /** Returns how long (ms) the current continuous touch has been held down. */
-    fun currentHoldAgeMs(): Long {
-        if (!holding || gestureStartMs == 0L) return 0L
-        return SystemClock.uptimeMillis() - gestureStartMs
+    fun resetDiagnostics() {
+        cancelCount = 0
     }
 
-    fun isHolding(): Boolean = holding
+    fun currentHoldAgeMs(): Long {
+        val start = gestureStartMs
+        if (isIdle || start == 0L) return 0L
+        return SystemClock.uptimeMillis() - start
+    }
+
+    fun isHolding(): Boolean = !isIdle
 
     fun movePaddleTo(targetX: Float, paddleY: Float, startXIfIdle: Float? = null) {
         val clampedX = targetX.coerceIn(2f, screenW - 2f)
@@ -72,74 +85,118 @@ class PongAccessibilityService : AccessibilityService() {
         desiredY = clampedY
         wantHold = true
 
-        if (!holding) {
+        // Only post a start request when truly IDLE; never collide with HOLDING or REFRESHING
+        if (isIdle) {
             val initX = (startXIfIdle ?: clampedX).coerceIn(2f, screenW - 2f)
             mainHandler.post {
-                if (wantHold && !holding) {
-                    currentX = initX
-                    currentY = clampedY
-                    lastStroke = null
-                    gestureStartMs = SystemClock.uptimeMillis()
-                    holding = true
-                    dispatchNextStroke()
+                if (wantHold && state == TouchState.IDLE) {
+                    startNewHold(initX, clampedY)
                 }
             }
         }
     }
 
     /**
-     * Cleanly lifts the virtual finger and immediately re-grabs at [regrabX].
-     * Prevents Android's 60-second GestureDescription.MAX_GESTURE_DURATION_MS cutoff
-     * and eliminates any cumulative relative-drag drift.
+     * Race-free touch refresh: flags the currently running stroke to lift cleanly
+     * inside its own onCompleted callback, then immediately re-touch at [regrabX].
+     * Guarantees zero overlapping dispatchGesture() calls.
      */
-    fun refreshTouchAt(regrabX: Float, paddleY: Float) {
-        val clampedX = regrabX.coerceIn(2f, screenW - 2f)
-        val clampedY = paddleY.coerceIn(2f, screenH - 2f)
-        wantHold = false
-        mainHandler.post {
-            finishStroke()
-            mainHandler.postDelayed({
-                currentX = clampedX
-                currentY = clampedY
-                desiredX = clampedX
-                desiredY = clampedY
-                lastStroke = null
-                gestureStartMs = SystemClock.uptimeMillis()
-                wantHold = true
-                holding = true
-                dispatchNextStroke()
-            }, 25L)
-        }
+    fun requestSafeRefresh(regrabX: Float, paddleY: Float) {
+        refreshX = regrabX.coerceIn(2f, screenW - 2f)
+        refreshY = paddleY.coerceIn(2f, screenH - 2f)
+        refreshRequested = true
     }
 
     fun releaseFinger() {
         wantHold = false
+        refreshRequested = false
         mainHandler.post {
-            if (!holding && lastStroke != null) {
-                finishStroke()
+            if (state == TouchState.IDLE && lastStroke != null) {
+                finishStroke(restartAfter = false)
             }
         }
     }
 
-    private fun finishStroke() {
+    private fun startNewHold(initX: Float, initY: Float) {
+        state = TouchState.HOLDING
+        isIdle = false
+        currentX = initX
+        currentY = initY
+        lastStroke = null
+        gestureStartMs = SystemClock.uptimeMillis()
+        dispatchNextStroke()
+    }
+
+    private fun goIdle() {
+        lastStroke = null
+        gestureStartMs = 0L
+        state = TouchState.IDLE
+        isIdle = true
+    }
+
+    private fun finishStroke(restartAfter: Boolean) {
         val stroke = lastStroke
         lastStroke = null
-        holding = false
         gestureStartMs = 0L
-        if (stroke != null) {
-            val path = Path().apply { moveTo(currentX, currentY) }
-            try {
-                val endStroke = stroke.continueStroke(path, 0L, 6L, false)
-                val gesture = GestureDescription.Builder().addStroke(endStroke).build()
-                dispatchGesture(gesture, null, null)
-            } catch (_: Exception) {
+
+        if (stroke == null) {
+            if (restartAfter && wantHold) {
+                startNewHold(refreshX, refreshY)
+            } else {
+                goIdle()
             }
+            return
+        }
+
+        val path = Path().apply { moveTo(currentX, currentY) }
+        val endStroke = try {
+            stroke.continueStroke(path, 0L, 6L, false)
+        } catch (_: Exception) {
+            if (restartAfter && wantHold) startNewHold(refreshX, refreshY) else goIdle()
+            return
+        }
+
+        val gesture = GestureDescription.Builder().addStroke(endStroke).build()
+        val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                afterLift(restartAfter)
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                afterLift(restartAfter)
+            }
+        }, mainHandler)
+
+        if (!dispatched) {
+            afterLift(restartAfter)
+        }
+    }
+
+    private fun afterLift(restartAfter: Boolean) {
+        if (restartAfter && wantHold) {
+            mainHandler.postDelayed({
+                if (wantHold && state == TouchState.REFRESHING) {
+                    startNewHold(refreshX, refreshY)
+                } else {
+                    goIdle()
+                }
+            }, 15L)
+        } else {
+            goIdle()
         }
     }
 
     private fun dispatchNextStroke() {
         if (!wantHold) {
-            finishStroke()
+            state = TouchState.REFRESHING
+            finishStroke(restartAfter = false)
+            return
+        }
+
+        if (refreshRequested) {
+            refreshRequested = false
+            state = TouchState.REFRESHING
+            finishStroke(restartAfter = true)
             return
         }
 
@@ -161,9 +218,7 @@ class PongAccessibilityService : AccessibilityService() {
                 prev.continueStroke(path, 0L, STROKE_DURATION_MS, true)
             }
         } catch (_: Exception) {
-            lastStroke = null
-            holding = false
-            gestureStartMs = 0L
+            goIdle()
             return
         }
 
@@ -173,24 +228,17 @@ class PongAccessibilityService : AccessibilityService() {
                 currentX = nextX
                 currentY = nextY
                 lastStroke = stroke
-                if (wantHold) {
-                    dispatchNextStroke()
-                } else {
-                    finishStroke()
-                }
+                dispatchNextStroke()
             }
 
             override fun onCancelled(gestureDescription: GestureDescription?) {
-                lastStroke = null
-                holding = false
-                gestureStartMs = 0L
+                cancelCount++
+                goIdle()
             }
         }, mainHandler)
 
         if (!dispatched) {
-            lastStroke = null
-            holding = false
-            gestureStartMs = 0L
+            goIdle()
         }
     }
 }

@@ -35,13 +35,13 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         val title = TextView(this).apply {
-            text = "Emoji Pong Bot v2"
+            text = "Emoji Pong Bot v3"
             textSize = 24f
             setTextColor(Color.BLACK)
             setPadding(0, 0, 0, 12)
         }
         val subtitle = TextView(this).apply {
-            text = "v2: 60s touch-limit fix, 2x faster drag, ROI tracking & OLS bounce math."
+            text = "v3: Fixed v2 badge-lock, gesture race condition & 20ms smooth drag."
             textSize = 14f
             setTextColor(Color.DKGRAY)
             setPadding(0, 0, 0, 36)
